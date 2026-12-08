@@ -4,6 +4,50 @@ All notable changes to `github.com/tonymontanov/go-bitget/v2` are documented
 here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.8.0 — 2026-12-08 (V2 private-stream lifecycle, cancel outcomes)
+
+### Added
+
+- **`mix` / `spot` `StreamClient.OnPrivateReconnect` / `ReconnectPrivate`.**
+  The V2 profiles get the private-socket hooks the `uta` profile already had.
+  `OnPrivateReconnect(fn) (remove func())` fires after every successful
+  RE-connect of the private socket (login ok + resubscribe sent), never for
+  the first connection; callbacks may be registered before the socket exists
+  and run in registration order on the connection's supervisor goroutine
+  before reading resumes, so they must not block. Order / fill / position
+  events that happened while the socket was down are not replayed by the
+  venue — a consumer re-seeds over REST from this callback.
+  `ReconnectPrivate(reason)` drops the private socket so it is dialled,
+  logged in and resubscribed afresh (nil before the first private
+  subscription, `ErrorKindInvalidRequest` after `Close`).
+- **`spot.Trading.CancelSymbolOrders(ctx, symbol)`** — the per-row variant of
+  `CancelAllOrders` (`cancel-symbol-order`): one `BatchOrderResult` per
+  `successList` / `failureList` row, failure rows carrying the per-row
+  `*bitget.Error`.
+
+### Fixed
+
+- **A late ctx cancellation no longer removes a newer subscription of the
+  same key** (`mix` / `spot`, public and private `Watch*`). Every V2 private
+  channel subscribes with `instId="default"` (or `coin="default"`), so a
+  second `Watch*` of the same channel replaced the first one's handler, and
+  the first call's cancellation then unsubscribed the key — the newer
+  subscription went silent. A `Watch*` call now removes only the
+  subscription it registered (`ws.Conn.UnsubscribeIfCurrent`); the
+  subscribe / unsubscribe ops of one connection are serialised together with
+  their registry change, so the venue sees them in registry order.
+- **`spot.Trading.CancelAllOrders` reported success whatever the venue
+  answered**: the response was discarded before decoding, so a populated
+  `failureList` never surfaced. It now returns the first failure row as
+  documented (use `CancelSymbolOrders` for every row).
+- **Cancel-batch rows are attributed by id** (`mix` / `spot`
+  `CancelBatchOrders`): `successList` / `failureList` rows are matched by
+  `clientOid`, then by `orderId`; position is only a fallback for rows that
+  carry neither id, and only when the envelope answers every request row
+  exactly once. Before, rows cancelled by `orderId` alone were matched by
+  position with the cursor restarting for `failureList`, so a refusal could
+  land on a row that had been cancelled.
+
 ## v2.7.0 — 2026-11-24 (connection liveness)
 
 ### Changed

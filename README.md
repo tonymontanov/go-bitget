@@ -38,6 +38,7 @@ The **UTA (V3)** family ships its REST core under v2.5 and its WebSocket
 | **v2.0-m6** mix↔spot private-WS symmetry | done | `spot.StreamClient.WatchAccount` over `coin="default"` + client-side per-coin filter; profile-local `spottypes.AccountUpdate` (per-asset, distinct from mix's per-margin-coin `roottypes.Balance`). `spot.StreamClient.WatchFills` + `mix.StreamClient.WatchFills` over `instId="default"` + client-side symbol filter; profile-local `spottypes.FillUpdate` / `mixtypes.FillUpdate` (mix carries `clientOid` / `posMode` / `tradeSide` / `profit` that spot does not). New `bgcommon.WSFeeDetail` + `ParseFeeDetailList` consumed by both profiles — the one piece of the fill push that has byte-identical wire across mix and spot. Audit pass on `mix/stream-private.go` extended contract-test coverage to M5 parity (orders filter / default-symbol / numeric-fields regression guards added; mix already implemented the M5 discipline since v1.2.x PARTIUSDT fixes). After M6 the mix and spot private surfaces are fully symmetric except `WatchPositions`, which is mix-only by venue contract. |
 | **v2.5** `uta/` profile (REST core) + demo | done | V3 Public / Account / Trade / Position / Strategy, hedge mode, `Config.Demo` (`paptrading`) |
 | **v2.6** `uta/` V3 WebSocket | done (private topics verified live 2026-09-23: order / fill / position / account on USDT-FUTURES + SPOT) | `uta.StreamClient`: `WatchTicker` / `WatchPublicTrades` / `WatchOrderBook` (books1/5/50 stateless; `books` local incremental book on the seq/pseq chain, resync on gap) + private account-wide `WatchOrders` / `WatchFills` / `WatchPositions` / `WatchAccount`; multi-handler fan-out over one wire subscription; `OnPublicReconnect` / `OnPrivateReconnect`; `Config.WS.UTAPublicURL` / `UTAPrivateURL` (demo host via `Config.Demo`). |
+| **v2.8** V2 private-stream lifecycle | done (not verified live) | `mix` / `spot` `StreamClient.OnPrivateReconnect` / `ReconnectPrivate`; a `Watch*` ctx cancellation removes only its own subscription (`ws.Conn.UnsubscribeIfCurrent`); `spot.Trading.CancelSymbolOrders` (per-row cancel-all); cancel-batch rows attributed by `clientOid` / `orderId`. |
 
 ## Quick start
 
@@ -295,7 +296,11 @@ instead of getting the socket dropped without a close frame.
 Unlike the V2 profiles, several `Watch*` calls for the same wire arg
 **share one wire subscription**: each handler detaches with its own `ctx`
 and the wire unsubscribe goes out with the last one — no consumer-side
-fan-out needed.
+fan-out needed. On the V2 profiles a second `Watch*` of the same arg
+replaces the first handler; since v2.8.0 the first call's `ctx`
+cancellation no longer removes the newer subscription. The V2
+`mix` / `spot` `StreamClient` exposes the same `OnPrivateReconnect` /
+`ReconnectPrivate` hooks (since v2.8.0).
 
 End-to-end runnable demos live under [`examples/`](./examples):
 

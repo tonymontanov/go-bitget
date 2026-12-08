@@ -203,6 +203,7 @@ subscription (e.g. `WatchLastPrice` + `WatchSpread` both ride `WatchTicker`).
 | `v2.0.0-m5` | spot private WS `WatchOrders` (instId="default" + client-side symbol filter; auth pre-flight → `ErrorKindAuth`) |
 | `v2.0.0-m6` | mix↔spot private-WS symmetry: `spot.WatchAccount` (per-asset) + `spot.WatchFills` + `mix.WatchFills`; shared `bgcommon.WSFeeDetail`; audited mix private streams to M5 test parity |
 | **`v2.0.0`** | **SPOT GA** — folded m1–m6 + four live PARTIUSDT wire fixes (candle granularity, batch-cancel path, cancel-replace `size`/`price`, rotated `newClientOid`) into a stable release; CHANGELOG roll-up; desk-core consumes the public tag |
+| `v2.8.0` | V2 private-stream lifecycle: `mix` / `spot` `StreamClient.OnPrivateReconnect` / `ReconnectPrivate` (as `uta`; shared `ws.ReconnectHooks`); a `Watch*` ctx cancellation removes only its own subscription (`ws.Conn.UnsubscribeIfCurrent`, ops serialised under `opMu`); `spot.Trading.CancelSymbolOrders` + `CancelAllOrders` decodes its envelope again; cancel-batch rows attributed by id (`bgcommon.MatchCancelRows`). Not verified live |
 
 Desk-core (`bitget-connector` branch): MIX connector cycle (B3–B5) and Spot
 connector cycle (T2b account/history, T2c public WS, `WatchOpenOrders` over
