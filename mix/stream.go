@@ -171,23 +171,28 @@ func (s *StreamClient) ensurePublicConn() *ws.Conn {
 	return s.publicConn
 }
 
-// detachOnContextDone watches ctx and unsubscribes the arg once the
-// caller cancels its context. Runs in its own goroutine; exits when ctx
-// fires or when the StreamClient is closed.
-func (s *StreamClient) detachOnContextDone(ctx context.Context, arg ws.SubscriptionArg) {
+// detachOnContextDone watches ctx and unsubscribes `sub` once the
+// caller cancels its context — only while sub is still the registered
+// subscription of its key: a newer Watch* of the same symbol and
+// channel replaced it and must survive a late cancellation of the
+// older call (the order-book engine of the key then stays too). Runs in
+// its own goroutine until ctx fires.
+func (s *StreamClient) detachOnContextDone(ctx context.Context, sub *ws.Subscription) {
 	if ctx == nil {
 		return
 	}
 	go func() {
 		<-ctx.Done()
-		var key string = arg.Key()
+		var key string = sub.Arg.Key()
 		s.mu.Lock()
 		var conn *ws.Conn = s.publicConn
-		delete(s.engines, key)
-		delete(s.orderbookSubs, key)
+		if s.orderbookSubs[key] == sub {
+			delete(s.engines, key)
+			delete(s.orderbookSubs, key)
+		}
 		s.mu.Unlock()
 		if conn != nil {
-			_ = conn.Unsubscribe(arg)
+			_, _ = conn.UnsubscribeIfCurrent(sub)
 		}
 	}()
 }
@@ -255,7 +260,7 @@ func (s *StreamClient) WatchOrderbook(
 		s.mu.Unlock()
 		return err
 	}
-	s.detachOnContextDone(ctx, arg)
+	s.detachOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -289,7 +294,7 @@ func (s *StreamClient) WatchTicker(
 	if err := conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachOnContextDone(ctx, arg)
+	s.detachOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -325,7 +330,7 @@ func (s *StreamClient) WatchTrades(
 	if err := conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachOnContextDone(ctx, arg)
+	s.detachOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -366,7 +371,7 @@ func (s *StreamClient) WatchKline(
 	if err := conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachOnContextDone(ctx, arg)
+	s.detachOnContextDone(ctx, sub)
 	return nil
 }
 

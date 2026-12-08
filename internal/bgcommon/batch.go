@@ -85,3 +85,87 @@ func ValidateBatchSize(label string, n int) error {
 	}
 	return nil
 }
+
+// MatchCancelRows pairs the rows of a cancel-batch envelope with the
+// request rows that produced them. Request row i is identified by
+// orderIDs[i] / clientOids[i] (either may be empty). The result holds,
+// for every successList / failureList row, the index of its request
+// row or -1 when the row cannot be attributed.
+//
+// Rules, applied to both lists together so one request row is never
+// claimed twice:
+//
+//  1. a row is matched by clientOid, then by orderId (a failure row
+//     carries both fields, see BatchFailureRow);
+//  2. a row that carries NEITHER id is matched by position — the next
+//     unclaimed request row, successList rows first — but only when
+//     the envelope answers every request row exactly once (row count
+//     equals request count); otherwise it stays unattributed;
+//  3. a row whose id matches no request row stays unattributed.
+func MatchCancelRows(orderIDs, clientOids []string, data BatchEnvelope) (success, failure []int) {
+	var n int = len(clientOids)
+	var byClientOid map[string]int = make(map[string]int, n)
+	var byOrderID map[string]int = make(map[string]int, n)
+	var i int
+	for i = 0; i < n; i++ {
+		if clientOids[i] != "" {
+			byClientOid[clientOids[i]] = i
+		}
+		if i < len(orderIDs) && orderIDs[i] != "" {
+			byOrderID[orderIDs[i]] = i
+		}
+	}
+	var claimed []bool = make([]bool, n)
+	success = make([]int, len(data.SuccessList))
+	failure = make([]int, len(data.FailureList))
+
+	var byID func(orderID, clientOid string) int = func(orderID, clientOid string) int {
+		var idx int
+		var ok bool
+		if clientOid != "" {
+			if idx, ok = byClientOid[clientOid]; ok && !claimed[idx] {
+				claimed[idx] = true
+				return idx
+			}
+		}
+		if orderID != "" {
+			if idx, ok = byOrderID[orderID]; ok && !claimed[idx] {
+				claimed[idx] = true
+				return idx
+			}
+		}
+		return -1
+	}
+	for i = 0; i < len(data.SuccessList); i++ {
+		success[i] = byID(data.SuccessList[i].OrderID, data.SuccessList[i].ClientOid)
+	}
+	for i = 0; i < len(data.FailureList); i++ {
+		failure[i] = byID(data.FailureList[i].OrderID, data.FailureList[i].ClientOid)
+	}
+
+	if len(data.SuccessList)+len(data.FailureList) != n {
+		return success, failure
+	}
+	var cursor int = 0
+	var next func() int = func() int {
+		for cursor < n && claimed[cursor] {
+			cursor++
+		}
+		if cursor >= n {
+			return -1
+		}
+		claimed[cursor] = true
+		return cursor
+	}
+	for i = 0; i < len(data.SuccessList); i++ {
+		if success[i] < 0 && data.SuccessList[i].OrderID == "" && data.SuccessList[i].ClientOid == "" {
+			success[i] = next()
+		}
+	}
+	for i = 0; i < len(data.FailureList); i++ {
+		if failure[i] < 0 && data.FailureList[i].OrderID == "" && data.FailureList[i].ClientOid == "" {
+			failure[i] = next()
+		}
+	}
+	return success, failure
+}

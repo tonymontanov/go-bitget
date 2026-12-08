@@ -36,8 +36,17 @@ DESIGN:
     channel keys off coin=marginCoin instead of instId — separate
     rule, untouched by this change.
 
-  - Reconnect / relogin / resubscribe is fully handled by ws.Conn —
-    the StreamClient never observes a transport reset.
+  - Reconnect / relogin / resubscribe is fully handled by ws.Conn.
+    Events that happened while the socket was down are NOT replayed
+    by the venue: OnPrivateReconnect reports every re-connect (after
+    login + resubscribe) so a consumer can re-seed over REST, and
+    ReconnectPrivate forces a fresh socket (watchdog hook).
+
+  - A Watch* call owns the subscription it registered: cancelling its
+    ctx removes that subscription only. Every private channel shares
+    the "default" key, so a newer Watch* of the same channel replaces
+    the handler, and a late cancellation of the replaced call is a
+    no-op (ws.Conn.UnsubscribeIfCurrent).
 
   - JSON wire shapes overlap heavily with the REST counterparts (see
     mix/account.go orderRow / positionRow / accountsRow) but a few
@@ -98,6 +107,11 @@ type privateConnState struct {
 	conn      *ws.Conn
 	ctx       context.Context
 	closeOnce sync.Once
+	// closed — set by closePrivate; ReconnectPrivate refuses afterwards.
+	closed bool
+	// hooks — OnPrivateReconnect callbacks; wired into ws.Config.OnConnect
+	// and usable before the connection exists.
+	hooks ws.ReconnectHooks
 }
 
 // ensurePrivateConn returns the lazily-constructed private WS
@@ -131,6 +145,7 @@ func (s *StreamClient) ensurePrivateConn() (*ws.Conn, error) {
 		ReconnectJitter:         cfg.WS.ReconnectJitter,
 		ReadBufferSize:          cfg.WS.ReadBufferSize,
 		WriteBufferSize:         cfg.WS.WriteBufferSize,
+		OnConnect:               s.privateState.hooks.OnConnect,
 	}
 
 	var metricsFactory bgmet.CounterFactory = cfg.Metrics
@@ -150,6 +165,7 @@ func (s *StreamClient) closePrivate() {
 	s.privateState.closeOnce.Do(func() {
 		s.privateState.mu.Lock()
 		defer s.privateState.mu.Unlock()
+		s.privateState.closed = true
 		if s.privateState.conn != nil {
 			_ = s.privateState.conn.Close()
 			s.privateState.conn = nil
@@ -157,11 +173,43 @@ func (s *StreamClient) closePrivate() {
 	})
 }
 
+// OnPrivateReconnect registers fn to be called after every successful
+// RE-connect of the private connection (login ok + resubscribe sent) —
+// never for the first connect. Order / fill / position events that
+// happened while the socket was down are NOT replayed by the venue: use
+// this callback to re-seed open orders / positions / balances over REST.
+// fn may be registered before the private connection exists; callbacks
+// run in registration order on the connection's supervisor goroutine
+// BEFORE reading resumes, so fn must not block. The returned func
+// removes the callback (idempotent).
+func (s *StreamClient) OnPrivateReconnect(fn func()) (remove func()) {
+	return s.privateState.hooks.Add(fn)
+}
+
+// ReconnectPrivate drops the private socket so it is dialled, logged in
+// and resubscribed afresh; OnPrivateReconnect callbacks fire when the
+// new socket is up. It is the hook for a watchdog that sees the private
+// channel silent while the socket is alive. Returns at once; nil when no
+// private socket exists yet; an ErrorKindInvalidRequest error after
+// Close. reason is logged only.
+func (s *StreamClient) ReconnectPrivate(reason string) error {
+	s.privateState.mu.Lock()
+	defer s.privateState.mu.Unlock()
+	if s.privateState.closed {
+		return errInvalidRequest("ReconnectPrivate", "stream client is closed")
+	}
+	if s.privateState.conn == nil {
+		return nil
+	}
+	return s.privateState.conn.Reconnect(reason)
+}
+
 // detachPrivateOnContextDone — same shape as detachOnContextDone but
-// keyed at the private socket. Kept separate so a future refactor can
-// add per-arg cleanup specific to private channels (e.g. dropping
-// position/orders maps) without touching the public path.
-func (s *StreamClient) detachPrivateOnContextDone(ctx context.Context, arg ws.SubscriptionArg) {
+// keyed at the private socket. Once ctx is done it removes `sub` only
+// while sub is still the registered subscription of its key: every
+// private channel shares instId="default", and a newer Watch* of the
+// same channel must survive a late cancellation of the older call.
+func (s *StreamClient) detachPrivateOnContextDone(ctx context.Context, sub *ws.Subscription) {
 	if ctx == nil {
 		return
 	}
@@ -171,7 +219,7 @@ func (s *StreamClient) detachPrivateOnContextDone(ctx context.Context, arg ws.Su
 		var conn *ws.Conn = s.privateState.conn
 		s.privateState.mu.Unlock()
 		if conn != nil {
-			_ = conn.Unsubscribe(arg)
+			_, _ = conn.UnsubscribeIfCurrent(sub)
 		}
 	}()
 }
@@ -235,7 +283,7 @@ func (s *StreamClient) WatchOrders(
 	if err = conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachPrivateOnContextDone(ctx, arg)
+	s.detachPrivateOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -295,7 +343,7 @@ func (s *StreamClient) WatchPositions(
 	if err = conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachPrivateOnContextDone(ctx, arg)
+	s.detachPrivateOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -353,7 +401,7 @@ func (s *StreamClient) WatchAccount(
 	if err = conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachPrivateOnContextDone(ctx, arg)
+	s.detachPrivateOnContextDone(ctx, sub)
 	return nil
 }
 
@@ -421,7 +469,7 @@ func (s *StreamClient) WatchFills(
 	if err = conn.Subscribe(sub); err != nil {
 		return err
 	}
-	s.detachPrivateOnContextDone(ctx, arg)
+	s.detachPrivateOnContextDone(ctx, sub)
 	return nil
 }
 

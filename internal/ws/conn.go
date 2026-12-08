@@ -37,6 +37,10 @@ CONCURRENCY:
   - mu guards subs/socket/closed/cancel.
   - writeMu guards the underlying gorilla/websocket conn writes (gorilla
     requires exclusive writes).
+  - opMu serialises Subscribe / Unsubscribe / UnsubscribeIfCurrent as a
+    whole (registry change + its wire op), so the venue receives the
+    subscribe / unsubscribe ops of one key in registry order. Lock
+    order: opMu → mu; opMu → writeMu.
   - Background goroutines (read-loop + ping-loop) are started afresh on
     every connect and torn down on every disconnect; the supervisor runs
     in its own goroutine for the entire lifetime of Conn.
@@ -169,6 +173,9 @@ type Conn struct {
 	closed bool
 	cancel context.CancelFunc
 
+	// opMu — see CONCURRENCY in the file header.
+	opMu sync.Mutex
+
 	writeMu sync.Mutex
 	// gate — outbound message budget; guarded by writeMu.
 	gate *writeGate
@@ -257,6 +264,8 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 		return bgerr.New(bgerr.ErrorKindInvalidRequest, "", "ws: invalid subscription", nil)
 	}
 	var key string = sub.Arg.Key()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -278,6 +287,8 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 // args — Unsubscribe is idempotent.
 func (c *Conn) Unsubscribe(arg SubscriptionArg) error {
 	var key string = arg.Key()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
 	delete(c.subs, key)
 	var socket *websocket.Conn = c.socket
@@ -286,6 +297,33 @@ func (c *Conn) Unsubscribe(arg SubscriptionArg) error {
 		return nil
 	}
 	return c.sendOp(socket, "unsubscribe", []SubscriptionArg{arg})
+}
+
+// UnsubscribeIfCurrent is Unsubscribe guarded by ownership: the arg of
+// sub is removed (and the unsubscribe op sent) only while sub itself is
+// the registered subscription of its key. When a newer Subscribe reused
+// the key, the call is a no-op and reports removed=false — a late
+// cancellation of a replaced subscription must not tear down its
+// successor. Safe for a nil sub (no-op).
+func (c *Conn) UnsubscribeIfCurrent(sub *Subscription) (removed bool, err error) {
+	if sub == nil {
+		return false, nil
+	}
+	var key string = sub.Arg.Key()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	if c.subs[key] != sub {
+		c.mu.Unlock()
+		return false, nil
+	}
+	delete(c.subs, key)
+	var socket *websocket.Conn = c.socket
+	c.mu.Unlock()
+	if socket == nil {
+		return true, nil
+	}
+	return true, c.sendOp(socket, "unsubscribe", []SubscriptionArg{sub.Arg})
 }
 
 // Close stops the supervisor and the underlying socket. Idempotent.

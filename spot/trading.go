@@ -655,22 +655,90 @@ CancelAllOrders cancels every open spot order for `symbol`.
 
 The endpoint returns a {successList, failureList} envelope; the SDK
 discards the per-row outcomes and returns a single error if Bitget
-populated failureList. Callers that need per-row visibility should
-enumerate open orders first and use CancelBatchOrders.
+populated failureList (the first failure row). Callers that need
+per-row visibility use CancelSymbolOrders.
 */
 func (t *TradingClient) CancelAllOrders(ctx context.Context, symbol string) error {
+	var data bgcommon.BatchEnvelope
+	var err error
+	data, err = t.cancelSymbolOrders(ctx, symbol, "spot.Trading.CancelAllOrders")
+	if err != nil {
+		return err
+	}
+	if len(data.FailureList) > 0 {
+		var f bgcommon.BatchFailureRow = data.FailureList[0]
+		return bitget.NewError(bitget.ErrorKindExchange, f.ErrorCode, "spot.Trading.CancelAllOrders: "+f.ErrorMsg, nil)
+	}
+	return nil
+}
+
+/*
+CancelSymbolOrders is the per-row variant of CancelAllOrders (same
+endpoint, same validation): it returns one BatchOrderResult per row of
+the {successList, failureList} envelope — successList rows first, with
+Order = {OrderID, ClientOrderID, Symbol, Status: cancelled}, then
+failureList rows with Err = the per-row *bitget.Error (code + message,
+the same shape as CancelBatchOrders) and ClientOrderID echoed when the
+venue sent one. A response without a decodable envelope yields an
+empty slice and nil error (as CancelAllOrders treats it as success).
+*/
+func (t *TradingClient) CancelSymbolOrders(ctx context.Context, symbol string) ([]spottypes.BatchOrderResult, error) {
+	var data bgcommon.BatchEnvelope
+	var err error
+	data, err = t.cancelSymbolOrders(ctx, symbol, "spot.Trading.CancelSymbolOrders")
+	if err != nil {
+		return nil, err
+	}
+	var results []spottypes.BatchOrderResult = make([]spottypes.BatchOrderResult, 0, len(data.SuccessList)+len(data.FailureList))
+	var ok bgcommon.BatchSuccessRow
+	for _, ok = range data.SuccessList {
+		results = append(results, spottypes.BatchOrderResult{
+			ClientOrderID: ok.ClientOid,
+			Order: &spottypes.OrderInfo{
+				OrderID:       ok.OrderID,
+				ClientOrderID: ok.ClientOid,
+				Symbol:        symbol,
+				Status:        roottypes.OrderStatusCancelled,
+			},
+		})
+	}
+	var fail bgcommon.BatchFailureRow
+	for _, fail = range data.FailureList {
+		results = append(results, spottypes.BatchOrderResult{
+			ClientOrderID: fail.ClientOid,
+			Err: bitget.NewError(
+				bitget.MapBitgetCode(fail.ErrorCode, fail.ErrorMsg),
+				fail.ErrorCode,
+				fail.ErrorMsg,
+				nil,
+			),
+		})
+	}
+	return results, nil
+}
+
+// cancelSymbolOrders sends cancel-symbol-order and decodes the envelope.
+// An undecodable data object is returned as an empty envelope: some
+// Bitget builds return an empty data object, and "no envelope" stays a
+// success so the helpers remain robust across minor API revisions.
+func (t *TradingClient) cancelSymbolOrders(ctx context.Context, symbol, label string) (bgcommon.BatchEnvelope, error) {
+	var data bgcommon.BatchEnvelope
 	if symbol == "" {
-		return bitget.NewError(
+		return data, bitget.NewError(
 			bitget.ErrorKindInvalidRequest, "",
-			"spot.Trading.CancelAllOrders: symbol is required (Bitget V2 spot has no cross-symbol cancel-all endpoint)",
+			label+": symbol is required (Bitget V2 spot has no cross-symbol cancel-all endpoint)",
 			nil,
 		)
 	}
 
 	var body cancelSymbolOrderBody = cancelSymbolOrderBody{Symbol: symbol}
 
+	// The response must be kept: before v2.8.0 it was discarded here
+	// (`var _, _, err = Do(...)`), the envelope never decoded and
+	// CancelAllOrders reported success whatever failureList held.
 	var resp rest.Response
-	var _, _, err = t.c.rest().Do(ctx, rest.Options{
+	var err error
+	resp, _, err = t.c.rest().Do(ctx, rest.Options{
 		Method: "POST",
 		Path:   "/api/v2/spot/trade/cancel-symbol-order",
 		Body:   body,
@@ -681,23 +749,12 @@ func (t *TradingClient) CancelAllOrders(ctx context.Context, symbol string) erro
 		},
 	})
 	if err != nil {
-		return err
+		return data, err
 	}
-
-	// cancel-symbol-order returns the standard envelope; surface the
-	// first failure as a typed exchange error, ignore success rows.
-	var data bgcommon.BatchEnvelope
 	if err = resp.UnmarshalData(&data); err != nil {
-		// Some Bitget builds return an empty data object — treat
-		// "no envelope" as success rather than an error so this
-		// helper stays robust across minor API revisions.
-		return nil
+		return bgcommon.BatchEnvelope{}, nil
 	}
-	if len(data.FailureList) > 0 {
-		var f bgcommon.BatchFailureRow = data.FailureList[0]
-		return bitget.NewError(bitget.ErrorKindExchange, f.ErrorCode, "spot.Trading.CancelAllOrders: "+f.ErrorMsg, nil)
-	}
-	return nil
+	return data, nil
 }
 
 // ---------------------------------------------------------------------
@@ -973,37 +1030,33 @@ func collateModifyResults(
 // collateCancelResults pairs cancel-batch outcomes with the
 // originating CancelOrderRequest rows. Cancellation responses do not
 // carry quantity / price; the success Order contains only OrderID +
-// ClientOrderID + a "cancelled" status placeholder.
+// ClientOrderID + a "cancelled" status placeholder. Rows are attributed
+// by clientOid / orderId (bgcommon.MatchCancelRows); position is only a
+// fallback for id-less rows when every request row is answered once.
+// An unattributed row is appended after the request rows.
 func collateCancelResults(
 	reqs []roottypes.CancelOrderRequest,
 	clientOids []string,
 	data bgcommon.BatchEnvelope,
 	symbol string,
 ) []spottypes.BatchOrderResult {
-	_ = reqs // kept in the signature for future side / orderType echo
 	var results []spottypes.BatchOrderResult = make([]spottypes.BatchOrderResult, len(clientOids))
-	var byClientOid map[string]*spottypes.BatchOrderResult = map[string]*spottypes.BatchOrderResult{}
-	var positional []*spottypes.BatchOrderResult
+	var orderIDs []string = make([]string, len(clientOids))
 	var i int
 	for i = 0; i < len(clientOids); i++ {
 		results[i] = spottypes.BatchOrderResult{ClientOrderID: clientOids[i]}
-		if clientOids[i] != "" {
-			byClientOid[clientOids[i]] = &results[i]
-		} else {
-			positional = append(positional, &results[i])
+		if i < len(reqs) {
+			orderIDs[i] = reqs[i].OrderID
 		}
 	}
+	var successIdx, failureIdx []int
+	successIdx, failureIdx = bgcommon.MatchCancelRows(orderIDs, clientOids, data)
 
 	var ok bgcommon.BatchSuccessRow
-	var idx int = 0
-	for _, ok = range data.SuccessList {
+	for i, ok = range data.SuccessList {
 		var target *spottypes.BatchOrderResult
-		if ok.ClientOid != "" {
-			target = byClientOid[ok.ClientOid]
-		}
-		if target == nil && idx < len(positional) {
-			target = positional[idx]
-			idx++
+		if successIdx[i] >= 0 {
+			target = &results[successIdx[i]]
 		}
 		var info *spottypes.OrderInfo = &spottypes.OrderInfo{
 			OrderID:       ok.OrderID,
@@ -1023,15 +1076,10 @@ func collateCancelResults(
 	}
 
 	var fail bgcommon.BatchFailureRow
-	idx = 0
-	for _, fail = range data.FailureList {
+	for i, fail = range data.FailureList {
 		var target *spottypes.BatchOrderResult
-		if fail.ClientOid != "" {
-			target = byClientOid[fail.ClientOid]
-		}
-		if target == nil && idx < len(positional) {
-			target = positional[idx]
-			idx++
+		if failureIdx[i] >= 0 {
+			target = &results[failureIdx[i]]
 		}
 		var perRowErr error = bitget.NewError(
 			bitget.MapBitgetCode(fail.ErrorCode, fail.ErrorMsg),

@@ -891,7 +891,10 @@ func collateBatchResultsFromCreate(
 // collateBatchResultsFromCancel pairs cancel-batch outcomes with the
 // originating CancelOrderRequest rows. Cancellation responses do not
 // carry quantity / price; the success Order contains only OrderID +
-// ClientOrderID + a "cancelled" status placeholder.
+// ClientOrderID + a "cancelled" status placeholder. Rows are attributed
+// by clientOid / orderId (bgcommon.MatchCancelRows); position is only a
+// fallback for id-less rows when every request row is answered once.
+// An unattributed row is appended after the request rows.
 func collateBatchResultsFromCancel(
 	reqs []roottypes.CancelOrderRequest,
 	clientOids []string,
@@ -899,28 +902,20 @@ func collateBatchResultsFromCancel(
 	symbol string,
 ) []mixtypes.BatchOrderResult {
 	var results []mixtypes.BatchOrderResult = make([]mixtypes.BatchOrderResult, len(reqs))
-	var byClientOid map[string]*mixtypes.BatchOrderResult = map[string]*mixtypes.BatchOrderResult{}
-	var positional []*mixtypes.BatchOrderResult
+	var orderIDs []string = make([]string, len(reqs))
 	var i int
 	for i = 0; i < len(reqs); i++ {
 		results[i] = mixtypes.BatchOrderResult{ClientOrderID: clientOids[i]}
-		if clientOids[i] != "" {
-			byClientOid[clientOids[i]] = &results[i]
-		} else {
-			positional = append(positional, &results[i])
-		}
+		orderIDs[i] = reqs[i].OrderID
 	}
+	var successIdx, failureIdx []int
+	successIdx, failureIdx = bgcommon.MatchCancelRows(orderIDs, clientOids, data)
 
 	var ok bgcommon.BatchSuccessRow
-	var idx int = 0
-	for _, ok = range data.SuccessList {
+	for i, ok = range data.SuccessList {
 		var target *mixtypes.BatchOrderResult
-		if ok.ClientOid != "" {
-			target = byClientOid[ok.ClientOid]
-		}
-		if target == nil && idx < len(positional) {
-			target = positional[idx]
-			idx++
+		if successIdx[i] >= 0 {
+			target = &results[successIdx[i]]
 		}
 		var info *mixtypes.OrderInfo = &mixtypes.OrderInfo{
 			OrderID:       ok.OrderID,
@@ -940,15 +935,10 @@ func collateBatchResultsFromCancel(
 	}
 
 	var fail bgcommon.BatchFailureRow
-	idx = 0
-	for _, fail = range data.FailureList {
+	for i, fail = range data.FailureList {
 		var target *mixtypes.BatchOrderResult
-		if fail.ClientOid != "" {
-			target = byClientOid[fail.ClientOid]
-		}
-		if target == nil && idx < len(positional) {
-			target = positional[idx]
-			idx++
+		if failureIdx[i] >= 0 {
+			target = &results[failureIdx[i]]
 		}
 		var perRowErr error = bitget.NewError(
 			bitget.MapBitgetCode(fail.ErrorCode, fail.ErrorMsg),
