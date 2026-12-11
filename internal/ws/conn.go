@@ -250,6 +250,11 @@ func NewConn(cfg Config, signer *auth.Signer, log bglog.Logger, mf bgmet.Counter
 // called.
 func (c *Conn) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return
+		}
 		var supCtx context.Context
 		supCtx, c.cancel = context.WithCancel(ctx)
 		go c.supervise(supCtx)
@@ -439,6 +444,11 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 	// the new socket — that way a stale push that arrived on the previous
 	// socket cannot race with the engine reset.
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = socket.Close()
+		return ErrConnClosed
+	}
 	c.socket = socket
 	var subsCopy []*Subscription = make([]*Subscription, 0, len(c.subs))
 	var s *Subscription

@@ -95,6 +95,7 @@ type StreamClient struct {
 	publicConn *ws.Conn
 	publicCtx  context.Context
 	closeOnce  sync.Once
+	closed     chan struct{}
 
 	// engines holds one orderbook engine per subscribed symbol.
 	// Indexed by ws.SubscriptionArg.Key() so the same key the registry
@@ -120,6 +121,7 @@ type StreamClient struct {
 
 func newStreamClient(c *Client) *StreamClient {
 	return &StreamClient{
+		closed:        make(chan struct{}),
 		c:             c,
 		engines:       make(map[string]*orderbook.Engine, 16),
 		orderbookSubs: make(map[string]*ws.Subscription, 16),
@@ -134,6 +136,7 @@ func newStreamClient(c *Client) *StreamClient {
 func (s *StreamClient) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
+		close(s.closed)
 		if s.publicConn != nil {
 			_ = s.publicConn.Close()
 			s.publicConn = nil
@@ -159,6 +162,11 @@ func errInvalidRequest(method, msg string) error {
 func (s *StreamClient) ensurePublicConn() *ws.Conn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		return nil
+	default:
+	}
 	if s.publicConn != nil {
 		return s.publicConn
 	}
@@ -198,11 +206,15 @@ func (s *StreamClient) ensurePublicConn() *ws.Conn {
 // older call (the order-book engine of the key then stays too). Runs
 // in its own goroutine until ctx fires.
 func (s *StreamClient) detachOnContextDone(ctx context.Context, sub *ws.Subscription) {
-	if ctx == nil {
+	if ctx == nil || ctx.Done() == nil {
 		return
 	}
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-s.closed:
+			return
+		case <-ctx.Done():
+		}
 		var key string = sub.Arg.Key()
 		s.mu.Lock()
 		var conn *ws.Conn = s.publicConn
@@ -245,6 +257,9 @@ func (s *StreamClient) WatchOrderbook(
 	}
 
 	var conn *ws.Conn = s.ensurePublicConn()
+	if conn == nil {
+		return ws.ErrConnClosed
+	}
 
 	var arg ws.SubscriptionArg = ws.SubscriptionArg{
 		InstType: SpotInstType,
@@ -299,6 +314,9 @@ func (s *StreamClient) WatchTicker(
 	}
 
 	var conn *ws.Conn = s.ensurePublicConn()
+	if conn == nil {
+		return ws.ErrConnClosed
+	}
 	var arg ws.SubscriptionArg = ws.SubscriptionArg{
 		InstType: SpotInstType,
 		Channel:  channelTicker,
@@ -335,6 +353,9 @@ func (s *StreamClient) WatchTrades(
 	}
 
 	var conn *ws.Conn = s.ensurePublicConn()
+	if conn == nil {
+		return ws.ErrConnClosed
+	}
 	var arg ws.SubscriptionArg = ws.SubscriptionArg{
 		InstType: SpotInstType,
 		Channel:  channelTrade,
@@ -376,6 +397,9 @@ func (s *StreamClient) WatchKline(
 	}
 
 	var conn *ws.Conn = s.ensurePublicConn()
+	if conn == nil {
+		return ws.ErrConnClosed
+	}
 	var arg ws.SubscriptionArg = ws.SubscriptionArg{
 		InstType: SpotInstType,
 		Channel:  "candle" + timeframe.Wire(),

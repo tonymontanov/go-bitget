@@ -702,3 +702,24 @@ func asBitgetError(err error, dst **bitget.Error) bool {
 	}
 	return false
 }
+
+// После остановки тот же тикер не должен открыть новый сокет.
+func TestCloseRejectsRepeatedTicker(t *testing.T) {
+	var mock *streamMockServer = newStreamMockServer(t)
+	defer mock.close()
+	var client *Client = makeStreamClient(t, mock)
+	var stream *StreamClient = client.Stream()
+	var watch = func() error {
+		return stream.WatchTicker(context.Background(), "BTCUSDT", func(mixtypes.MarketTicker) {}, nil)
+	}
+	if err := watch(); err != nil {
+		t.Fatal(err)
+	}
+	mock.waitSubscribe(t, "ticker")
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch(); err == nil {
+		t.Fatal("после Close повторная подписка прошла")
+	}
+}

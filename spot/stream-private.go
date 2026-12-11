@@ -128,6 +128,9 @@ func (s *StreamClient) ensurePrivateConn() (*ws.Conn, error) {
 
 	s.privateState.mu.Lock()
 	defer s.privateState.mu.Unlock()
+	if s.privateState.closed {
+		return nil, ws.ErrConnClosed
+	}
 	if s.privateState.conn != nil {
 		return s.privateState.conn, nil
 	}
@@ -212,11 +215,15 @@ func (s *StreamClient) ReconnectPrivate(reason string) error {
 // Watch* of the same channel must survive a late cancellation of the
 // older call.
 func (s *StreamClient) detachPrivateOnContextDone(ctx context.Context, sub *ws.Subscription) {
-	if ctx == nil {
+	if ctx == nil || ctx.Done() == nil {
 		return
 	}
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-s.closed:
+			return
+		case <-ctx.Done():
+		}
 		s.privateState.mu.Lock()
 		var conn *ws.Conn = s.privateState.conn
 		s.privateState.mu.Unlock()

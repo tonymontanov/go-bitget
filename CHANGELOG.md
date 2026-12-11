@@ -4,6 +4,10 @@ All notable changes to `github.com/tonymontanov/go-bitget/v2` are documented
 here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.8.1 — 2026-12-11
+
+- Closing a V2 spot or mix stream releases subscription waiters and prevents a concurrent or later watch from reopening the socket.
+
 ## v2.8.0 — 2026-12-08 (V2 private-stream lifecycle, cancel outcomes)
 
 ### Added
