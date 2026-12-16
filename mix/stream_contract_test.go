@@ -703,7 +703,7 @@ func asBitgetError(err error, dst **bitget.Error) bool {
 	return false
 }
 
-// После остановки тот же тикер не должен открыть новый сокет.
+// The same ticker must not open a new socket after shutdown.
 func TestCloseRejectsRepeatedTicker(t *testing.T) {
 	var mock *streamMockServer = newStreamMockServer(t)
 	defer mock.close()
@@ -720,6 +720,6 @@ func TestCloseRejectsRepeatedTicker(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := watch(); err == nil {
-		t.Fatal("после Close повторная подписка прошла")
+		t.Fatal("resubscription succeeded after Close")
 	}
 }
